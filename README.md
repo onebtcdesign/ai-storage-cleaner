@@ -2,17 +2,17 @@
 
 一个给 Codex / AI Agent 使用的只读存储分析 skill，用来快速看清 macOS / Windows 电脑和外接盘里到底是什么占空间。
 
-当前版本：`v1.1.0`
+当前版本：`v1.3.0`
 
 ## ai-storage-cleaner
 
-`ai-storage-cleaner` 是一个 macOS / Windows 只读存储分析 skill。它会扫描本机和可见外接盘，找出最占空间的目录、单个大文件和重复文件，并把可处理项分成三类：
+`ai-storage-cleaner` 是一个 macOS / Windows 只读存储分析 skill。它会扫描本机、系统级 `/Library/` 目录和可见外接盘，找出最占空间的目录、已卸载软件的孤儿残留、长期未打开的闲置应用、单个大文件和重复文件，并把可处理项分成三类：
 
-- 🟢 可自动清理：缓存、临时文件、开发缓存等可再生内容。
-- 🟡 需要确认：视频素材、项目归档、聊天附件、浏览器 Profile 等用户数据。
-- 🔴 谨慎处理：应用本体或不建议手动删除的核心数据，只给定位和卸载建议。
+- 🟢 可自动清理：细粒度应用缓存、开发包管理缓存（uv / npm / pnpm store / Xcode / Cursor 旧版 Agent 缓存等）。
+- 🟡 需要确认：已卸载软件残留、视频素材、项目归档、聊天附件、浏览器 Profile / 端侧模型、系统级残留目录。
+- 🔴 谨慎处理：重复安装的应用、长期未用/大体积应用候选，只给定位和只读可复制的彻底卸载命令，不在网页内直接卸载。
 
-核心安全原则：扫描阶段只读；网页里的清理动作默认只把白名单路径移到废纸篓/回收站，不直接删除。清空废纸篓/回收站需要用户自己完成。
+核心安全原则：扫描阶段只读；网页里的清理动作默认只把白名单路径移到废纸篓/回收站，不直接删除，且硬编码保护系统目录与聚合根目录。清空废纸篓/回收站始终由用户自己完成。
 
 ## 一键安装
 
@@ -48,7 +48,7 @@ mkdir -p ~/.codex/skills && rm -rf ~/.codex/skills/ai-storage-cleaner && cp -R a
 
 ## 怎么使用
 
-通常不需要手动运行脚本，直接在 Codex 里发起请求即可：
+通常不需要手动运行脚本，直接在 Codex / AI 助手里发起请求即可：
 
 ```text
 帮我看看电脑存储
@@ -56,33 +56,25 @@ mkdir -p ~/.codex/skills && rm -rf ~/.codex/skills/ai-storage-cleaner && cp -R a
 清理空间，先生成一份安全报告
 ```
 
-Codex 会按 skill 流程自动执行：
+AI 会按 skill 流程自动执行：
 
 ```bash
 cd ~/.codex/skills/ai-storage-cleaner
-python3 scripts/scan.py > /tmp/storage_scan.json
+python3 scripts/scan.py > /tmp/storage_scan.json              # 完整扫描（含外接盘、大文件与查重）
+# 或快速扫描主盘（约 5~15 秒）：
+# python3 scripts/scan.py --quick > /tmp/storage_scan.json
 python3 scripts/analyze.py /tmp/storage_scan.json /tmp/storage_analysis.json
 python3 scripts/server.py /tmp/storage_analysis.json
 ```
 
-`server.py` 会启动一个只绑定 `127.0.0.1` 的本地网页报告服务。报告里的按钮支持：
+`server.py` 会启动一个只绑定 `127.0.0.1` 的本地网页报告服务。报告支持：
 
-- 🟢 绿灯项：在访达/资源管理器打开、移到废纸篓/回收站、批量移到废纸篓/回收站。
-- 🟡 黄灯项：先打开路径确认；只有明确安全的候选目录才提供移到废纸篓/回收站。
-- 🔴 红灯项：只定位到应用或目录，提示正规卸载/应用内清理，不提供删除按钮。
+- 🟢 绿灯项：在访达/资源管理器打开、单条移废纸篓/回收站、**勾选批量移废纸篓/回收站**。
+- 🟡 黄灯项：自动标注 `已卸载残留` / `外接盘` / `系统级`；用户级安全候选支持勾选或单条移废纸篓，App 托管数据与系统目录只提供定位打开。
+- 🔴 红灯项：自动识别重复/并行安装的应用（通过 `Info.plist` 辨别真实版本）和长期未用应用候选，只定位不直接删。
+- **应用程序**：展示每个应用的**最后打开时间 / 闲置标签**与**本体 + 关联数据真实总占用**，支持按「全部 / 长期未用 / 含大量关联数据」筛选，并提供只读 **「卸载命令」** 复制弹窗。
+- **实时闭环**：顶部支持 **「刷新余量」**（显示相对初始空闲空间的 `+X.X GB` 增量）与 **「打开废纸篓」**，侧边栏实时累计已移入废纸篓的体量。
 - 大文件和重复文件：只提供打开路径，方便用户人工判断，不参与自动删除。
-
-## 效果有哪些
-
-- 生成一份交互式 HTML 存储报告。
-- 展示系统盘容量、已用/可用空间、外接盘占用和分段图例。
-- 给出占用排行 Top 5。
-- 自动识别可再生缓存、聊天/浏览器/项目数据、大应用候选。
-- 枚举最大的单个文件，比如视频、镜像、压缩包、虚拟机文件。
-- 识别大文件重复副本，估算保留 1 份后可节省的空间。
-- 增加应用程序体积排行，只定位应用位置，不在网页内卸载。
-- 使用左侧导航的全屏报告 UI：概览、存储分析、大文件、重复文件、应用程序五个模块。
-- 所有自动清理都走白名单和浏览器确认，只移到废纸篓/回收站。
 
 ## 报告截图
 
@@ -111,6 +103,25 @@ open ~/Desktop/storage-report.html
 
 ## 版本说明
 
+### v1.3.0
+
+- **扫描能力升级（`scan.py`）**：
+  - 新增 `--quick` 快速扫描模式与 `--no-external` 参数，并向 `stderr` 输出阶段进度，避免长时间无响应感。
+  - 新增 macOS `/Library/Developer`、`/Library/Application Support`、`/Library/Caches` 系统级扫描，不再漏掉大型模拟器/套件系统残留。
+  - 新增应用程序 `Info.plist` 元信息（`bundle_id` / `display_name`）、`mdls` 最后打开时间与关联数据聚合统计（计算「本体 + 数据」真实总占用）。
+  - 新增**已卸载软件孤儿残留检测**（`orphans`）与环境安全检查（`xcode-select` / `CommandLineTools` / `nvm`）。
+- **分析引擎修复与增强（`analyze.py`）**：
+  - 彻底修复父子目录重复计算（排除 `~/Library`、`~/Library/Caches`、`~/.cache`、`~/Library/pnpm` 等聚合根目录并做嵌套去重）。
+  - 修复外接盘体量撑爆概览页主盘进度条的问题，`tier_stats` 严格按系统盘口径统计。
+  - 修复进程推断误判（如 iTerm2 / Gemini / Antigravity 不再误标为 Google Chrome）。
+  - 自动识别重复/并行应用、长期未用应用，并为应用生成只读可复制的彻底卸载命令（卸载 Xcode 自动附带 `xcode-select` 切换提示）。
+- **报告与安全服务体验升级（`server.py` + `report_template.html`）**：
+  - 新增**勾选批量移废纸篓**与全选/取消全选控制条。
+  - 新增 `GET /disk` **「刷新余量」**（带释放增量徽章）与 **「打开废纸篓」** 快捷入口，侧边栏实时累计本次移入废纸篓体量。
+  - 应用程序页签新增闲置筛选、本体+数据拆分显示、以及只读 **「卸载命令」** 复制弹窗。
+  - `server.py` 增加聚合/系统根目录纵深防护，杜绝误删核心根目录。
+- **规则沉淀（`SKILL.md` & `references/macos.md`）**：补充 Xcode `CommandLineTools` 切换、`nvm` 默认版本核查、`Info.plist` 辨别双版本应用等实战防踩坑清单。
+
 ### v1.1.0
 
 - 报告改为左侧导航 + 右侧工作台的全屏交互界面。
@@ -126,5 +137,5 @@ open ~/Desktop/storage-report.html
 
 脚本只使用 Python 3 标准库，不需要 `pip install`。
 
-- macOS：依赖系统自带的 `du`、`diskutil`、`find`、`osascript`。
+- macOS：依赖系统自带的 `du`、`diskutil`、`find`、`mdls`、`osascript`。
 - Windows：需要先安装 Python 3，清理动作使用系统回收站 API。

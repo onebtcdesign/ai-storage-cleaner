@@ -8,6 +8,8 @@ The analysis JSON is produced by Claude after interpreting scan.py output.
 Schema (all sections optional except system):
 
 {
+  "version": "1.3.0",
+  "scan_mode": "full|quick",
   "generated_at": "2026-05-28 12:00:00",
   "scan_seconds": 42.1,
   "report": {title, computer_name},
@@ -15,18 +17,22 @@ Schema (all sections optional except system):
   "system": {os, build, arch, user, home, computer_name, filesystem,
              disk_total, disk_used, disk_free, purgeable,
              disks:[{name,mount,total,used,free,external}]},
+  "safety_checks": {xcode_select_path, clt_installed, nvm?},
+  "orphans": [{name, path, size_kb, size_h, source, reason}],
   "top5": [{rank, tier(green|yellow|red), size, type, name, path, note}],
   "green":  [{name, path, size_estimate, cleanup_level(light|medium|deep),
-              kill_processes:[], trash_paths:[...], commands:[{label,cmd}]}],
+              kill_processes:[], trash_paths:[...], commands:[{label,cmd}], tag?}],
   "yellow": [{name, path, size, cleanup_level(light|medium|deep),
-              content_profile, why_manual, disposal, risk, trash_paths:[...]?, open_note?}],
+              content_profile, why_manual, disposal, risk, trash_paths:[...]?, open_note?, tag?}],
   "red":    [{name, path, size, cleanup_level(light|medium|deep),
               why_keep, indirect_release, auto_reclaim, app_paths:[...]?}],
   "big_files": [{name, path, size, kind, ext}],          # largest single files (open-only)
   "duplicates": [{name, size, count, wasted, kind, paths:[...]}],  # duplicate sets (open-only)
-  "applications": [{name, path, size, kind}],            # app size ranking (open-only)
+  "applications": [{name, display_name?, bundle_id?, path, size, data_size?, total_size?,
+                    last_used?, days_unused?, usage_badge?, usage_tone?, related_paths?,
+                    uninstall_cmd?, kind}],              # app ranking (open-only + copyable cmd)
   "denied": ["/path/one", ...],
-  "summary": {overview, tier_stats:{green,yellow,red}, priority:[...], long_term:[...]}
+  "summary": {overview, tier_stats:{green,yellow,red}, external_stats?, priority:[...], long_term:[...]}
 }
 """
 import json

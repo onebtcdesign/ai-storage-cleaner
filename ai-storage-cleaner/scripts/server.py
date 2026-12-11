@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Serve the storage report with a guarded one-click safe-clean API (macOS + Windows).
+"""Serve the storage report with a guarded one-click safe-clean API (macOS + Windows) — v1.3.0.
 
 Starts on 127.0.0.1 + a random port + a random per-session token, serves the
-interactive report, and exposes POST /action to move allowlisted paths to Trash.
-Stop with Ctrl+C.
+interactive report, exposes POST /action to move allowlisted paths to Trash,
+open paths in Finder/Explorer, or open Trash/Recycle Bin, and exposes GET /disk
+for live disk-space refresh. Stop with Ctrl+C.
 
 Usage:
     server.py <analysis.json|storage-report.html>
@@ -11,13 +12,11 @@ Usage:
 
 SAFETY MODEL — read before changing:
 - Allowlist: only paths listed in this report's green/yellow items
-  `trash_paths` are accepted for Trash/Recycling. These paths may live under the
-  home directory or on external volumes, but every request path is realpath-
-  resolved and must exactly match the report allowlist. Anything else is
-  rejected. This is the core guard — the endpoint cannot be used to delete
-  arbitrary files.
+  `trash_paths` are accepted for Trash/Recycling. Every request path is
+  realpath-resolved and must exactly match the report allowlist. System roots
+  and aggregate Library roots are unconditionally rejected.
 - Bound to 127.0.0.1 only; every POST requires the session token; Host header
-  must be 127.0.0.1 (blocks DNS-rebinding from a malicious page).
+  must be 127.0.0.1 or localhost (blocks DNS-rebinding from malicious pages).
 - Safety mode is always on by default: destructive actions are "trash" only
   (Finder / Recycle Bin, reversible). Hard delete is intentionally not exposed.
   The browser confirms each action before sending.
@@ -44,9 +43,28 @@ TRASH_ALLOW = set()
 OPEN_ALLOW = set()
 LOG_PATH = ""
 
+PROTECTED_TRASH_ROOTS = {
+    "/", "/System", "/Library", "/usr", "/bin", "/sbin", "/private", "/Applications",
+    HOME,
+    os.path.realpath(os.path.join(HOME, "Library")),
+    os.path.realpath(os.path.join(HOME, "Library", "Caches")),
+    os.path.realpath(os.path.join(HOME, "Library", "Application Support")),
+    os.path.realpath(os.path.join(HOME, "Library", "Containers")),
+    os.path.realpath(os.path.join(HOME, "Library", "Group Containers")),
+    os.path.realpath(os.path.join(HOME, ".cache")),
+}
+
 
 def expand(p):
     return os.path.realpath(os.path.expanduser(p))
+
+
+def human_bytes(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit not in ("B", "KB") else f"{int(n)} {unit}"
+        n /= 1024
 
 
 def read_report_data(src):
@@ -70,30 +88,28 @@ def load(src):
     data = read_report_data(src)
     with open(TEMPLATE, encoding="utf-8") as f:
         tpl = f.read()
-    # 两套白名单：
-    #   trash = 绿灯 + 橙灯 trash_paths（全部只准移废纸篓/回收站）
-    #   open  = trash 全集 + 橙灯 path + 红灯 app_paths + 应用排行路径
-    #           （仅"在文件管理器打开"，非破坏性）
     trash_allow, open_allow = set(), set()
     for it in data.get("green", []):
         for p in (it.get("trash_paths") or []):
             rp = expand(p)
-            trash_allow.add(rp); open_allow.add(rp)
+            if rp not in PROTECTED_TRASH_ROOTS and not rp.startswith("/Library/"):
+                trash_allow.add(rp)
+            open_allow.add(rp)
     for it in data.get("yellow", []):
         for p in (it.get("trash_paths") or []):
             rp = expand(p)
-            trash_allow.add(rp); open_allow.add(rp)
+            if rp not in PROTECTED_TRASH_ROOTS and not rp.startswith("/Library/"):
+                trash_allow.add(rp)
+            open_allow.add(rp)
         if it.get("path"):
             rp = expand(it["path"])
             if os.path.exists(rp):
                 open_allow.add(rp)
-    # 红灯只允许"打开"（应用本体在 /Applications，删除让用户在访达里自己卸）
     for it in data.get("red", []):
         for p in (it.get("app_paths") or []):
             rp = expand(p)
             if os.path.exists(rp):
                 open_allow.add(rp)
-    # 大文件 / 重复文件：只给"在文件管理器打开"，让用户自己审查删除（非破坏性，不进 trash 白名单）
     for it in data.get("big_files", []):
         if it.get("path"):
             rp = expand(it["path"])
@@ -104,12 +120,17 @@ def load(src):
             rp = expand(p)
             if os.path.exists(rp):
                 open_allow.add(rp)
-    # 应用程序模块：只允许定位打开，不允许从网页移废纸篓/回收站。
     for it in data.get("applications", []):
         if it.get("path"):
             rp = expand(it["path"])
             if os.path.exists(rp):
                 open_allow.add(rp)
+        for rel in (it.get("related_paths") or []):
+            p = rel.get("path") if isinstance(rel, dict) else rel
+            if p:
+                rp = expand(p)
+                if os.path.exists(rp):
+                    open_allow.add(rp)
     return data, tpl, trash_allow, open_allow
 
 
@@ -123,8 +144,6 @@ def move_to_trash(path):
 
 
 def _trash_macos(path):
-    # osascript Finder delete -> macOS Trash, recoverable. First run may prompt
-    # for Finder automation permission. Fall back to ~/.Trash move if it fails.
     script = 'tell application "Finder" to delete (POSIX file %s as alias)' % json.dumps(path)
     r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
     if r.returncode != 0:
@@ -134,8 +153,6 @@ def _trash_macos(path):
 
 
 def _trash_windows(path):
-    # Send to Recycle Bin via SHFileOperationW with FOF_ALLOWUNDO (stdlib ctypes).
-    # UNTESTED on this build — verify on a real Windows machine.
     import ctypes
     from ctypes import wintypes
 
@@ -157,11 +174,61 @@ def _trash_windows(path):
     FOF_SILENT = 0x0004
     op = SHFILEOPSTRUCTW()
     op.wFunc = FO_DELETE
-    op.pFrom = os.path.abspath(path) + "\x00\x00"  # double-null terminated list
+    op.pFrom = os.path.abspath(path) + "\x00\x00"
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if rc != 0:
         raise OSError("SHFileOperation failed (code %d)" % rc)
+
+
+def open_trash_window():
+    """Non-destructive: open Finder Trash / Windows Recycle Bin for user review."""
+    if sys.platform == "darwin":
+        script = 'tell application "Finder"\nopen trash\nactivate\nend tell'
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if r.returncode != 0:
+            r2 = subprocess.run(["open", os.path.join(HOME, ".Trash")], capture_output=True, text=True)
+            if r2.returncode != 0:
+                raise OSError((r.stderr or r2.stderr or "打开废纸篓失败").strip())
+    elif sys.platform.startswith("win"):
+        subprocess.run(["explorer", "shell:RecycleBinFolder"])
+    else:
+        raise OSError("打开废纸篓仅支持 macOS / Windows")
+
+
+def live_disk_status():
+    """Read-only live disk usage snapshot for the Refresh button."""
+    root = (os.environ.get("SystemDrive", "C:") + "\\") if sys.platform.startswith("win") else "/"
+    t, u, f = shutil.disk_usage(root)
+    disks = []
+    for d in (DATA.get("system", {}).get("disks") or []):
+        mp = d.get("mount")
+        if mp and os.path.exists(mp):
+            try:
+                dt, du, df = shutil.disk_usage(mp)
+                disks.append({
+                    "name": d.get("name"),
+                    "mount": mp,
+                    "total": human_bytes(dt),
+                    "used": human_bytes(du),
+                    "free": human_bytes(df),
+                    "external": bool(d.get("external")),
+                })
+                continue
+            except OSError:
+                pass
+        disks.append(d)
+    return {
+        "ok": True,
+        "disk_total": human_bytes(t),
+        "disk_used": human_bytes(u),
+        "disk_free": human_bytes(f),
+        "free_gb": round(f / (1024 ** 3), 2),
+        "used_gb": round(u / (1024 ** 3), 2),
+        "total_gb": round(t / (1024 ** 3), 2),
+        "disks": disks,
+        "checked_at": time.strftime("%H:%M:%S"),
+    }
 
 
 def init_log(src):
@@ -201,24 +268,20 @@ def read_log():
 
 
 def open_in_file_manager(path):
-    # 非破坏性：在访达 / 资源管理器里打开该位置，方便用户自己审查删除
     target = path if os.path.isdir(path) else os.path.dirname(path)
     if sys.platform == "darwin":
-        # .app 是 bundle，对它用 open 会"启动应用"而非显示；必须用 open -R 在访达里选中。
         if target.rstrip("/").endswith(".app"):
             r = subprocess.run(["open", "-R", target], capture_output=True, text=True)
             if r.returncode != 0:
                 raise OSError((r.stderr or "open -R 失败").strip())
             return
-        # 普通文件夹：先试直接打开看内容；沙盒容器（如微信）open 会报 -10814，
-        # 退回 open -R 在父目录里选中它。两者都失败才算错。
         r = subprocess.run(["open", target], capture_output=True, text=True)
         if r.returncode != 0:
             r2 = subprocess.run(["open", "-R", target], capture_output=True, text=True)
             if r2.returncode != 0:
                 raise OSError((r.stderr or r2.stderr or "open 失败").strip())
     elif sys.platform.startswith("win"):
-        subprocess.run(["explorer", target])  # explorer 退出码不可靠，不据此判成败
+        subprocess.run(["explorer", target])
     else:
         raise OSError("打开文件夹仅支持 macOS / Windows")
 
@@ -235,14 +298,32 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _check_host(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost")
+
     def do_GET(self):
+        if not self._check_host():
+            self._send(403, json.dumps({"ok": False, "error": "host 不被允许"}))
+            return
         if self.path in ("/", "/index.html"):
             blob = json.dumps(DATA, ensure_ascii=False)
-            cfg = json.dumps({"token": TOKEN, "endpoint": "/action", "logEndpoint": "/log", "safeMode": True})
+            cfg = json.dumps({
+                "token": TOKEN,
+                "endpoint": "/action",
+                "logEndpoint": "/log",
+                "diskEndpoint": "/disk",
+                "safeMode": True,
+            })
             html = TPL.replace("__REPORT_DATA__", blob).replace("__DELETE_CONFIG__", cfg)
             self._send(200, html, "text/html; charset=utf-8")
         elif self.path == "/log":
             self._send(200, json.dumps(read_log(), ensure_ascii=False))
+        elif self.path == "/disk":
+            try:
+                self._send(200, json.dumps(live_disk_status(), ensure_ascii=False))
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         else:
             self._send(404, "not found", "text/plain")
 
@@ -250,9 +331,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/action":
             self._send(404, json.dumps({"ok": False, "error": "not found"}))
             return
-        # DNS-rebinding guard: only accept local Host
-        host = (self.headers.get("Host") or "").split(":")[0]
-        if host not in ("127.0.0.1", "localhost"):
+        if not self._check_host():
             self._send(403, json.dumps({"ok": False, "error": "host 不被允许"}))
             return
         n = int(self.headers.get("Content-Length", 0))
@@ -265,6 +344,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, json.dumps({"ok": False, "error": "token 校验失败"}))
             return
         mode = req.get("mode")
+        if mode == "open_trash":
+            try:
+                open_trash_window()
+                self._send(200, json.dumps({"ok": True}))
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "error": str(e)}))
+            return
         allow = {"trash": TRASH_ALLOW, "open": OPEN_ALLOW}.get(mode)
         if allow is None:
             self._send(400, json.dumps({"ok": False, "error": "安全模式只支持移到废纸篓/回收站或打开文件夹"}))
@@ -275,14 +361,14 @@ class Handler(BaseHTTPRequestHandler):
             if rp not in allow:
                 self._send(403, json.dumps({"ok": False, "error": "路径不在白名单：%s" % p}))
                 return
-            if mode == "trash" and (rp == "/" or rp in ("/System", "/Library", "/usr", "/bin", "/sbin", "/private", "/Applications")):
-                self._send(403, json.dumps({"ok": False, "error": "拒绝处理系统级路径：%s" % p}))
+            if mode == "trash" and (rp in PROTECTED_TRASH_ROOTS or rp.startswith("/Library/")):
+                self._send(403, json.dumps({"ok": False, "error": "拒绝处理系统或聚合根目录：%s" % p}))
                 return
             try:
                 if mode == "open":
                     open_in_file_manager(rp)
                 elif not os.path.exists(rp):
-                    pass  # already gone, treat as success
+                    pass
                 else:
                     move_to_trash(rp)
                 done.append(p)

@@ -1,32 +1,44 @@
 #!/usr/bin/env python3
-"""Read-only storage scanner (macOS + Windows).
+"""Read-only storage scanner (macOS + Windows) — v1.3.0.
 
-Collects disk usage, system info, and per-directory size breakdowns for the
-hot spots that typically eat disk, and emits one JSON blob to stdout for Claude
-to interpret and classify. Auto-detects the OS and scans the right locations.
+Collects disk usage, system info, per-directory size breakdowns, app metadata
+(last-used date, bundle ID, associated data), uninstalled orphan leftovers,
+big single files, and duplicate candidates. Auto-detects the OS and emits one
+JSON blob to stdout for AI analysis.
 
 STRICTLY READ-ONLY: only sizes/lists/reads metadata. Never creates, moves, or
 deletes anything.
 
-Output shape (same on both OSes):
-{
-  "generated_at", "scan_seconds",
-  "system": {os, build, arch, user, home, computer_name, filesystem,
-             disk_total, disk_used, disk_free, purgeable,
-             disks: [{name, mount, total, used, free, external}]},   # all volumes/drives
-  "groups": { "<group>": [{name, path, size_kb, size_h}], ... },
-  "big_files": [{name, path, size_kb, size_h, ext}],          # largest single files
-  "duplicates": [{size_kb, size_h, count, wasted_kb, wasted_h, paths:[...]}]
-}
+Usage:
+    python3 scripts/scan.py > /tmp/storage_scan.json
+    python3 scripts/scan.py --quick > /tmp/storage_scan.json
+    python3 scripts/scan.py --no-external > /tmp/storage_scan.json
+
+Flags:
+    --quick        Fast system-disk scan (skips external volume deep scans and
+                   full-disk big-file / duplicate walks).
+    --no-external  Skip scanning external volumes / non-system drives.
+    --quiet        Suppress stage progress logs on stderr.
 """
+import argparse
+import datetime
 import hashlib
 import json
 import os
+import plistlib
+import re
 import shutil
+import subprocess
 import sys
 import time
 
 HOME = os.path.expanduser("~")
+QUIET = False
+
+
+def log_step(msg):
+    if not QUIET:
+        print(f"[scan] {msg}", file=sys.stderr, flush=True)
 
 
 def human(kb):
@@ -45,10 +57,6 @@ def safe_key(name):
 # ======================================================================
 # macOS
 # ======================================================================
-import re
-import subprocess
-
-
 def run(cmd, timeout=180):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
@@ -56,23 +64,29 @@ def run(cmd, timeout=180):
         return ""
 
 
+def du_kb(path, timeout=180):
+    """Return total size of a path in KB (macOS), or 0 on failure."""
+    if not path or not os.path.exists(path):
+        return 0
+    out = run(["du", "-sk", path], timeout=timeout)
+    m = re.match(r"\s*(\d+)", out)
+    return int(m.group(1)) if m else 0
+
+
 def du_children(path, min_kb=51200, limit=40):
     """Size every immediate child of `path`, sorted desc. macOS.
 
     One `du -k -d 1` call sizes all direct children at once (much faster than
     spawning du per child). The parent's own line is dropped; symlinked
-    children are skipped to match the old behavior.
+    children are skipped.
     """
     if not os.path.isdir(path):
         return []
     try:
-        # Probe readability first so we still emit a clear denied marker.
         os.listdir(path)
     except PermissionError:
         return [{"name": "(permission denied)", "path": path,
                  "size_kb": 0, "size_h": "?", "denied": True}]
-    # -d 1: one level deep; -k: KB. Errors on unreadable subdirs go to stderr
-    # and are ignored, the readable children still come back on stdout.
     out = run(["du", "-k", "-d", "1", path], timeout=600)
     root = os.path.realpath(path)
     results = []
@@ -83,9 +97,9 @@ def du_children(path, min_kb=51200, limit=40):
         kb = int(m.group(1))
         child = m.group(2)
         if os.path.realpath(child) == root:
-            continue  # the parent total line
+            continue
         if os.path.dirname(child.rstrip("/")) != path.rstrip("/"):
-            continue  # defensive: keep only direct children
+            continue
         if os.path.islink(child):
             continue
         if kb < min_kb:
@@ -100,20 +114,37 @@ MAC_TARGETS = [
     ("home", HOME, 102400),
     ("library", os.path.join(HOME, "Library"), 51200),
     ("caches", os.path.join(HOME, "Library/Caches"), 51200),
+    ("dot_cache", os.path.join(HOME, ".cache"), 51200),
     ("containers", os.path.join(HOME, "Library/Containers"), 51200),
     ("group_containers", os.path.join(HOME, "Library/Group Containers"), 51200),
     ("app_support", os.path.join(HOME, "Library/Application Support"), 51200),
-    ("applications", "/Applications", 102400),
+    ("system_developer", "/Library/Developer", 51200),
+    ("system_app_support", "/Library/Application Support", 51200),
+    ("system_caches", "/Library/Caches", 51200),
+    ("applications", "/Applications", 81920),
     ("downloads", os.path.join(HOME, "Downloads"), 51200),
     ("dev_caches", None, 51200),
 ]
 
+# Specific, safe-to-inspect developer cache locations (avoids catching whole
+# ~/.cache or ~/Library/pnpm which may contain custom runtimes or global bins).
 MAC_DEV_CACHE_PATHS = [
-    "~/Library/Caches/pip", "~/Library/Caches/uv", "~/.cache", "~/.cargo",
-    "~/.npm", "~/.pnpm-store", "~/.gradle", "~/.m2",
-    "~/Library/Developer/Xcode/DerivedData", "~/Library/Developer/CoreSimulator",
-    "~/Library/Developer/Xcode/iOS DeviceSupport", "~/Library/pnpm",
-    "~/go/pkg", "~/.docker",
+    "~/Library/Caches/pip",
+    "~/Library/Caches/uv",
+    "~/.cargo/registry",
+    "~/.npm",
+    "~/.pnpm-store",
+    "~/Library/pnpm/store",
+    "~/.gradle/caches",
+    "~/.m2/repository",
+    "~/Library/Developer/Xcode/DerivedData",
+    "~/Library/Developer/CoreSimulator",
+    "~/Library/Developer/Xcode/iOS DeviceSupport",
+    "~/Library/Application Support/Cursor/CachedData",
+    "~/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker",
+    "~/.local/share/cursor-agent",
+    "~/go/pkg",
+    "~/.docker",
 ]
 
 
@@ -123,17 +154,349 @@ def dev_caches_macos():
         path = os.path.expanduser(p)
         if not os.path.isdir(path):
             continue
-        out = run(["du", "-sk", path], timeout=180)
-        m = re.match(r"\s*(\d+)", out)
-        if not m:
-            continue
-        kb = int(m.group(1))
+        kb = du_kb(path, timeout=180)
         if kb < 51200:
             continue
         results.append({"name": os.path.basename(path.rstrip("/")) or path,
                         "path": path, "size_kb": kb, "size_h": human(kb)})
     results.sort(key=lambda r: r["size_kb"], reverse=True)
     return results
+
+
+def _read_app_plist_macos(app_path):
+    """Read Info.plist for a .app bundle (or nested .app inside a folder)."""
+    candidates = [os.path.join(app_path, "Contents", "Info.plist")]
+    if os.path.isdir(app_path) and not app_path.endswith(".app"):
+        try:
+            for child in os.listdir(app_path):
+                if child.endswith(".app"):
+                    candidates.append(os.path.join(app_path, child, "Contents", "Info.plist"))
+        except OSError:
+            pass
+    for plist_path in candidates:
+        if os.path.isfile(plist_path):
+            try:
+                with open(plist_path, "rb") as f:
+                    pl = plistlib.load(f)
+                return {
+                    "bundle_id": str(pl.get("CFBundleIdentifier") or ""),
+                    "bundle_name": str(pl.get("CFBundleName") or ""),
+                    "display_name": str(pl.get("CFBundleDisplayName") or pl.get("CFBundleName") or ""),
+                    "version": str(pl.get("CFBundleShortVersionString") or ""),
+                }
+            except Exception:
+                continue
+    return {"bundle_id": "", "bundle_name": "", "display_name": "", "version": ""}
+
+
+def _parse_last_used_macos(app_path):
+    """Read kMDItemLastUsedDate via mdls -> (YYYY-MM-DD or None, days_unused or None)."""
+    raw = run(["mdls", "-raw", "-name", "kMDItemLastUsedDate", app_path], timeout=10).strip()
+    if not raw or raw == "(null)":
+        return None, None
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", raw)
+    if not m:
+        return None, None
+    date_str = m.group(1)
+    try:
+        dt = datetime.date.fromisoformat(date_str)
+        days = max(0, (datetime.date.today() - dt).days)
+        return date_str, days
+    except ValueError:
+        return date_str, None
+
+
+def _norm_token(s):
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (s or "").lower())
+
+
+def enrich_applications_macos(groups):
+    """Add Info.plist metadata, last-used dates, and associated data to apps."""
+    apps = groups.get("applications") or []
+    # Index candidate data directories (Support, Containers, Caches, System Support)
+    data_pools = []
+    for gkey in ("app_support", "containers", "group_containers", "caches", "system_app_support"):
+        for it in groups.get(gkey) or []:
+            if it.get("denied") or not it.get("path"):
+                continue
+            data_pools.append((gkey, it))
+
+    enriched = []
+    for item in apps:
+        path = item.get("path")
+        if not path or item.get("denied"):
+            enriched.append(item)
+            continue
+        meta = _read_app_plist_macos(path)
+        last_used, days_unused = _parse_last_used_macos(path)
+        app_stem = re.sub(r"\.app$", "", item.get("name", ""), flags=re.I)
+
+        # Build match keys for this app
+        bid = meta["bundle_id"].lower()
+        tokens = set()
+        for cand in (app_stem, meta["display_name"], meta["bundle_name"]):
+            nt = _norm_token(cand)
+            if len(nt) >= 3:
+                tokens.add(nt)
+            # Also handle common brand aliases
+            if nt == "videofusionmacos":
+                tokens.update({"jianyingpro", "lvpro"})
+            elif nt == "wechat":
+                tokens.update({"xinwechat"})
+            elif nt == "googlechrome":
+                tokens.update({"chrome"})
+            elif nt == "lark" and "electron.lark" in bid:
+                tokens.update({"larkshell", "feishu"})
+            elif nt == "wpsoffice":
+                tokens.update({"kingsoft", "wpsoffice"})
+            elif "photoshop" in nt:
+                tokens.update({"adobe"})
+
+        related = []
+        seen_rel = set()
+        related_kb = 0
+        for gkey, dit in data_pools:
+            dpath = dit["path"]
+            dname = dit.get("name", "")
+            dlow = dname.lower()
+            dnorm = _norm_token(dname)
+            matched = False
+            if bid and (dlow == bid or dlow.endswith("." + bid) or bid in dlow):
+                matched = True
+            elif dnorm in tokens:
+                # Guard against Lark domestic (LarkShell) matching LarkSuite overseas (com.larksuite.macos.lark)
+                if "larksuite" in bid and dnorm == "larkshell":
+                    matched = False
+                elif "electron.lark" in bid and "larksuite" in dlow:
+                    matched = False
+                else:
+                    matched = True
+            elif bid and len(bid.split(".")) >= 3:
+                last_seg = _norm_token(bid.split(".")[-1])
+                if len(last_seg) >= 5 and dnorm == last_seg and last_seg not in ("macos", "desktop", "client", "helper", "apple"):
+                    matched = True
+
+            if matched and dpath not in seen_rel:
+                seen_rel.add(dpath)
+                related.append({
+                    "name": dname,
+                    "path": dpath,
+                    "size_kb": dit.get("size_kb", 0),
+                    "size_h": dit.get("size_h", "?"),
+                    "group": gkey,
+                })
+                related_kb += dit.get("size_kb", 0)
+
+        # Also check Xcode's ~/Library/Developer/Xcode + /Library/Developer/CoreSimulator
+        if bid == "com.apple.dt.xcode" or app_stem.lower() == "xcode":
+            for extra in (
+                os.path.join(HOME, "Library/Developer/Xcode"),
+                os.path.join(HOME, "Library/Developer/CoreSimulator"),
+                "/Library/Developer/CoreSimulator",
+            ):
+                if os.path.isdir(extra) and extra not in seen_rel:
+                    ekb = du_kb(extra, timeout=60)
+                    if ekb >= 51200:
+                        seen_rel.add(extra)
+                        related.append({
+                            "name": os.path.basename(extra),
+                            "path": extra,
+                            "size_kb": ekb,
+                            "size_h": human(ekb),
+                            "group": "developer",
+                        })
+                        related_kb += ekb
+
+        # Fallback: if Spotlight has no kMDItemLastUsedDate (common for CLI-launched
+        # or auto-updated Electron apps like Cursor/Figma/Notion), infer recency
+        # from the latest mtime of the app's own data directories.
+        last_used_source = "spotlight" if last_used else None
+        if last_used is None and related:
+            latest_ts = 0.0
+            for rel in related:
+                rp = rel.get("path")
+                if not rp:
+                    continue
+                try:
+                    st = os.stat(rp)
+                    if st.st_mtime > latest_ts:
+                        latest_ts = st.st_mtime
+                except OSError:
+                    continue
+            if latest_ts > 0:
+                dt = datetime.date.fromtimestamp(latest_ts)
+                last_used = dt.isoformat()
+                days_unused = max(0, (datetime.date.today() - dt).days)
+                last_used_source = "data_mtime"
+
+        row = dict(item)
+        row["bundle_id"] = meta["bundle_id"]
+        row["display_name"] = meta["display_name"] or app_stem
+        row["version"] = meta["version"]
+        row["last_used"] = last_used
+        row["last_used_source"] = last_used_source
+        row["days_unused"] = days_unused
+        row["related_paths"] = related
+        row["related_kb"] = related_kb
+        row["related_h"] = human(related_kb) if related_kb > 0 else ""
+        row["total_kb"] = item.get("size_kb", 0) + related_kb
+        row["total_h"] = human(row["total_kb"])
+        enriched.append(row)
+
+    enriched.sort(key=lambda r: r.get("total_kb", r.get("size_kb", 0)), reverse=True)
+    groups["applications"] = enriched
+    return enriched
+
+
+# Known non-app / system / runtime folders in Application Support & Containers
+# that should NOT be flagged as uninstalled-app orphans.
+ORPHAN_IGNORE_TOKENS = {
+    "apple", "caches", "clouddocs", "crashreporter", "dock", "fileprovider",
+    "google", "icloud", "knowledge", "mobilesync", "syncservices", "addressbook",
+    "callhistorydb", "callhistorytransactions", "differentialprivacy",
+    "facetimelogs", "icloud", "animoji", "assistant", "billing", "cef",
+    "comapplewallpaper", "antigravity", "codex", "claude", "mozilla",
+    "microsoft", "jetbrains", "adobe", "tencent", "bytedance", "lark",
+    "larkshell", "feishu", "wechat", "telegram", "discord", "figma", "notion",
+    "obsidian", "cursor", "vscode", "code", "spotify", "1password", "iterm2",
+    "homebrew", "pnpm", "npm", "pip", "uv", "raycast", "alfred", "cleanmymac",
+    "clash", "flclash", "singbox", "screenstudio", "downie", "handbrake",
+    "zoom", "zoomus", "keynote", "pages", "numbers", "xcode", "developer",
+    "googledrive", "dropbox", "onedrive", "baidunetdisk", "adrive", "tldraw",
+    "voicestudio", "grok", "grokbot", "chatgpt", "gemini", "concat",
+}
+
+
+def detect_orphans_macos(groups):
+    """Find large dirs in ~/Library/Application Support & Containers whose app
+    bundle no longer exists in /Applications, /System/Applications, or ~/Applications.
+    """
+    installed_tokens = set()
+    installed_bids = set()
+    app_dirs = [
+        "/Applications",
+        "/System/Applications",
+        os.path.join(HOME, "Applications"),
+        "/Library/Input Methods",
+        os.path.join(HOME, "Library", "Input Methods"),
+    ]
+    for root in app_dirs:
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry_name in entries:
+            if entry_name.startswith("."):
+                continue
+            full = os.path.join(root, entry_name)
+            stem = re.sub(r"\.app$", "", entry_name, flags=re.I)
+            nt = _norm_token(stem)
+            if nt:
+                installed_tokens.add(nt)
+            if entry_name.endswith(".app") or os.path.isdir(full):
+                meta = _read_app_plist_macos(full)
+                if meta["bundle_id"]:
+                    installed_bids.add(meta["bundle_id"].lower())
+                    for seg in meta["bundle_id"].lower().split("."):
+                        if len(seg) >= 4 and seg not in ("com", "org", "net", "app", "mac", "macos", "desktop", "electron"):
+                            installed_tokens.add(_norm_token(seg))
+                for nm in (meta["display_name"], meta["bundle_name"]):
+                    if nm:
+                        installed_tokens.add(_norm_token(nm))
+
+    # Also collect CLI/tool names in ~/.codex, ~/.claude, ~/.gemini etc.
+    cli_tokens = {"codex", "claude", "gemini", "antigravity", "cursor", "vscode", "code"}
+
+    orphans = []
+    for gkey in ("app_support", "containers"):
+        for item in groups.get(gkey) or []:
+            if item.get("denied") or not item.get("path"):
+                continue
+            kb = item.get("size_kb", 0)
+            if kb < 102400:  # >= 100 MB
+                continue
+            name = item.get("name", "")
+            low = name.lower()
+            norm = _norm_token(name)
+            # Skip Apple system bundles & UUID containers (UUIDs need manual check)
+            if low.startswith("com.apple.") or re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-", low):
+                continue
+            if norm in ORPHAN_IGNORE_TOKENS or norm in cli_tokens:
+                continue
+            # Check if matched by any installed app token or bundle id
+            matched = False
+            if low in installed_bids:
+                matched = True
+            else:
+                for bid in installed_bids:
+                    if low == bid or low.startswith(bid + ".") or bid.startswith(low + "."):
+                        matched = True
+                        break
+            if not matched:
+                for tok in installed_tokens:
+                    if len(tok) >= 4 and (tok == norm or tok in norm or norm in tok):
+                        matched = True
+                        break
+            if not matched:
+                orphans.append({
+                    "name": name,
+                    "path": item["path"],
+                    "size_kb": kb,
+                    "size_h": item.get("size_h") or human(kb),
+                    "source": gkey,
+                    "reason": "未在应用程序目录中找到对应软件，疑似已卸载软件的残留数据。",
+                })
+    orphans.sort(key=lambda x: x["size_kb"], reverse=True)
+    return orphans[:20]
+
+
+def safety_checks_macos():
+    """Collect read-only environment guards (Xcode CLI, nvm Node versions)."""
+    checks = {}
+    xs = run(["xcode-select", "-p"], timeout=5).strip()
+    checks["xcode_select_path"] = xs
+    checks["clt_installed"] = os.path.isdir("/Library/Developer/CommandLineTools")
+
+    nvm_root = os.path.join(HOME, ".nvm", "versions", "node")
+    if os.path.isdir(nvm_root):
+        default_alias = ""
+        alias_file = os.path.join(HOME, ".nvm", "alias", "default")
+        if os.path.isfile(alias_file):
+            try:
+                with open(alias_file, encoding="utf-8") as f:
+                    default_alias = f.read().strip()
+            except OSError:
+                pass
+        versions = []
+        for v in sorted(os.listdir(nvm_root)):
+            vp = os.path.join(nvm_root, v)
+            if not os.path.isdir(vp):
+                continue
+            kb = du_kb(vp, timeout=30)
+            nm_dir = os.path.join(vp, "lib", "node_modules")
+            global_pkgs = []
+            if os.path.isdir(nm_dir):
+                try:
+                    global_pkgs = [
+                        p for p in sorted(os.listdir(nm_dir))
+                        if p not in ("npm", "corepack", ".bin") and not p.startswith(".")
+                    ]
+                except OSError:
+                    pass
+            versions.append({
+                "version": v,
+                "path": vp,
+                "size_kb": kb,
+                "size_h": human(kb),
+                "global_packages": global_pkgs[:20],
+            })
+        checks["nvm"] = {
+            "default_alias": default_alias,
+            "versions": versions,
+        }
+    return checks
 
 
 def system_info_macos():
@@ -177,7 +540,6 @@ def list_external_volumes_macos():
             continue
         try:
             st = os.stat(mount)
-            # Skip the root volume alias and unmounted stubs.
             if st.st_dev == os.stat("/").st_dev:
                 continue
             t, u, f = shutil.disk_usage(mount)
@@ -207,11 +569,21 @@ def list_disks_macos(total, used, free):
     return disks
 
 
-def scan_macos():
+def scan_macos(quick=False, include_external=True):
+    log_step("读取系统与磁盘信息...")
     system = system_info_macos()
     groups = {}
+    log_step("扫描主目录、应用缓存、开发目录与系统级残留...")
     for key, path, floor in MAC_TARGETS:
         groups[key] = dev_caches_macos() if key == "dev_caches" else du_children(path, min_kb=floor)
+
+    log_step("分析应用程序最后打开时间与关联数据...")
+    enrich_applications_macos(groups)
+
+    log_step("检测已卸载软件的孤儿残留与环境依赖...")
+    orphans = detect_orphans_macos(groups)
+    safety_checks = safety_checks_macos()
+
     external_volumes = [d for d in system.get("disks", []) if d.get("external") and d.get("mount")]
     groups["external_volumes"] = [
         {
@@ -225,13 +597,15 @@ def scan_macos():
         }
         for d in external_volumes
     ]
-    for d in external_volumes:
-        groups["volume_" + safe_key(d["name"])] = du_children(d["mount"], min_kb=51200, limit=80)
-    return system, groups
+    if include_external and not quick:
+        for d in external_volumes:
+            log_step(f"扫描外接盘：{d['name']}...")
+            groups["volume_" + safe_key(d["name"])] = du_children(d["mount"], min_kb=51200, limit=80)
+    return system, groups, orphans, safety_checks
 
 
 # ======================================================================
-# Windows  (UNTESTED on this build — stdlib only: os, shutil, ctypes)
+# Windows  (stdlib only: os, shutil, ctypes)
 # ======================================================================
 def dir_size_bytes(path):
     """Recursive size in bytes via os.scandir. Skips symlinks and unreadable."""
@@ -319,7 +693,8 @@ def system_info_windows():
     return info
 
 
-def scan_windows():
+def scan_windows(quick=False, include_external=True):
+    log_step("读取 Windows 系统与磁盘信息...")
     system = system_info_windows()
     profile = os.environ.get("USERPROFILE", HOME)
     local = os.environ.get("LOCALAPPDATA", os.path.join(profile, "AppData", "Local"))
@@ -337,12 +712,22 @@ def scan_windows():
     for key, path, floor in targets:
         groups[key] = scandir_children(path, min_kb=floor)
 
+    # Merge program_files into applications ranking for Windows UI parity
+    apps = list(groups.get("program_files") or []) + list(groups.get("program_files_x86") or [])
+    apps.sort(key=lambda r: r.get("size_kb", 0), reverse=True)
+    groups["applications"] = apps[:40]
+
     dev_paths = [
-        os.path.join(profile, ".cache"), os.path.join(profile, ".npm"),
-        os.path.join(profile, ".gradle"), os.path.join(profile, ".m2"),
-        os.path.join(profile, ".nuget", "packages"), os.path.join(profile, ".cargo"),
-        os.path.join(local, "pip", "Cache"), os.path.join(local, "Yarn"),
-        os.path.join(local, "uv"), os.path.join(local, "ms-playwright"),
+        os.path.join(profile, ".npm"),
+        os.path.join(profile, ".gradle", "caches"),
+        os.path.join(profile, ".m2", "repository"),
+        os.path.join(profile, ".nuget", "packages"),
+        os.path.join(profile, ".cargo", "registry"),
+        os.path.join(local, "pip", "Cache"),
+        os.path.join(local, "Yarn"),
+        os.path.join(local, "uv"),
+        os.path.join(local, "pnpm", "store"),
+        os.path.join(local, "ms-playwright"),
         os.path.join(local, "go-build"),
     ]
     dev = []
@@ -372,17 +757,19 @@ def scan_windows():
         }
         for d in drives
     ]
-    for d in drives:
-        groups["volume_" + safe_key(d["name"])] = scandir_children(d["mount"], min_kb=51200, limit=80)
-    return system, groups
+    if include_external and not quick:
+        for d in drives:
+            log_step(f"扫描其他盘符：{d['name']}...")
+            groups["volume_" + safe_key(d["name"])] = scandir_children(d["mount"], min_kb=51200, limit=80)
+    return system, groups, [], {}
 
 
 # ======================================================================
 # Big single files + duplicate detection (cross-platform)
 # ======================================================================
-BIG_FILE_MIN_KB = 51200        # 50 MB: floor for "large single file" candidates
-BIG_FILE_TOP = 40              # how many big files to surface in the report
-DUP_MIN_KB = 51200             # only dedup files this large (where it pays off)
+BIG_FILE_MIN_KB = 51200
+BIG_FILE_TOP = 40
+DUP_MIN_KB = 51200
 DUP_MAX_GROUPS = 40
 
 
@@ -392,15 +779,11 @@ def _file_ext(path):
 
 
 def find_big_files_macos(roots, min_kb=BIG_FILE_MIN_KB):
-    """List candidate big files via find (C-speed), then stat each for size.
-
-    find does not follow symlinks by default (no loops). -x keeps it on the
-    starting filesystem, so a home scan won't descend into mounted volumes.
-    """
     seen, out = set(), []
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
+        log_step(f"扫描大文件：{root}...")
         res = run(["find", "-x", root, "-type", "f", "-size", "+%dk" % min_kb], timeout=600)
         for path in res.splitlines():
             if not path or path in seen:
@@ -421,11 +804,11 @@ def find_big_files_macos(roots, min_kb=BIG_FILE_MIN_KB):
 
 
 def walk_big_files(roots, min_kb=BIG_FILE_MIN_KB):
-    """Pure os.walk variant (Windows): collect files >= min_kb."""
     seen, out = set(), []
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
+        log_step(f"扫描大文件：{root}...")
         for dirpath, _dirs, filenames in os.walk(root):
             for name in filenames:
                 p = os.path.join(dirpath, name)
@@ -445,13 +828,8 @@ def walk_big_files(roots, min_kb=BIG_FILE_MIN_KB):
     out.sort(key=lambda r: r["size_kb"], reverse=True)
     return out
 
-def _chunk_hash(path, size_bytes, chunk=262144):
-    """Cheap content fingerprint: sha1 of head + tail chunks (+ exact size).
 
-    Reading only the first and last 256 KB makes this fast on huge media files
-    while still being reliable enough to flag genuine duplicates for the user to
-    review. We never claim certainty — the report tells users to verify.
-    """
+def _chunk_hash(path, size_bytes, chunk=262144):
     h = hashlib.sha1()
     h.update(str(size_bytes).encode())
     try:
@@ -466,12 +844,6 @@ def _chunk_hash(path, size_bytes, chunk=262144):
 
 
 def find_duplicates(big_files, min_kb=DUP_MIN_KB, max_groups=DUP_MAX_GROUPS):
-    """Group big_files by identical size, then confirm with a chunk hash.
-
-    Reuses the already-collected big_files list (no extra disk walk). Only files
-    >= min_kb are considered, since duplicate detection pays off on large files.
-    Returns groups of >= 2 matching paths, sorted by wasted space desc.
-    """
     by_size = {}
     for f in big_files:
         if f["size_kb"] < min_kb:
@@ -490,7 +862,7 @@ def find_duplicates(big_files, min_kb=DUP_MIN_KB, max_groups=DUP_MAX_GROUPS):
         for paths in by_hash.values():
             if len(paths) < 2:
                 continue
-            wasted_kb = size_kb * (len(paths) - 1)  # keep one copy
+            wasted_kb = size_kb * (len(paths) - 1)
             groups.append({
                 "size_kb": size_kb, "size_h": human(size_kb),
                 "count": len(paths), "wasted_kb": wasted_kb,
@@ -500,37 +872,63 @@ def find_duplicates(big_files, min_kb=DUP_MIN_KB, max_groups=DUP_MAX_GROUPS):
     return groups[:max_groups]
 
 
-def big_file_roots(system):
-    """Where to hunt for big single files: home + each external volume root."""
+def big_file_roots(system, include_external=True):
     roots = [HOME]
-    for d in system.get("disks", []):
-        if d.get("external") and d.get("mount"):
-            roots.append(d["mount"])
+    if include_external:
+        for d in system.get("disks", []):
+            if d.get("external") and d.get("mount"):
+                roots.append(d["mount"])
     return roots
 
 
-# ======================================================================
 def main():
+    global QUIET
+    parser = argparse.ArgumentParser(description="Read-only storage scanner (macOS + Windows)")
+    parser.add_argument("--quick", action="store_true",
+                        help="Fast system-disk scan (skip external deep scan & full-disk big-file walk)")
+    parser.add_argument("--no-external", action="store_true",
+                        help="Skip external volumes / non-system drives")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Suppress progress logs on stderr")
+    args = parser.parse_args()
+    QUIET = args.quiet
+    include_external = not args.no_external
+
     started = time.time()
     if sys.platform == "darwin":
-        system, groups = scan_macos()
-        big_files = find_big_files_macos(big_file_roots(system))
+        system, groups, orphans, safety_checks = scan_macos(
+            quick=args.quick, include_external=include_external
+        )
+        big_files = [] if args.quick else find_big_files_macos(
+            big_file_roots(system, include_external=include_external)
+        )
     elif sys.platform.startswith("win"):
-        system, groups = scan_windows()
-        big_files = walk_big_files(big_file_roots(system))
+        system, groups, orphans, safety_checks = scan_windows(
+            quick=args.quick, include_external=include_external
+        )
+        big_files = [] if args.quick else walk_big_files(
+            big_file_roots(system, include_external=include_external)
+        )
     else:
         print(json.dumps({"error": "unsupported_platform", "platform": sys.platform,
                           "message": "scan.py supports macOS and Windows only."},
                          ensure_ascii=False))
         return
-    duplicates = find_duplicates(big_files)
+
+    duplicates = [] if args.quick else find_duplicates(big_files)
+    elapsed = round(time.time() - started, 1)
+    log_step(f"扫描完成，耗时 {elapsed}s。")
     data = {
+        "version": "1.3.0",
+        "scan_mode": "quick" if args.quick else "full",
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "system": system,
         "groups": groups,
+        "orphans": orphans,
+        "safety_checks": safety_checks,
         "big_files": big_files[:BIG_FILE_TOP],
         "duplicates": duplicates,
-        "scan_seconds": round(time.time() - started, 1),
+        "scan_seconds": elapsed,
     }
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
