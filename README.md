@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/ai-storage-cleaner-icon.png" alt="AI Storage Cleaner Icon" width="120" />
+</p>
+
 # ai-storage-cleaner
 
 一个给 Codex / AI Agent 使用的只读存储分析 skill，用来快速看清 macOS / Windows 电脑和外接盘里到底是什么占空间。
@@ -87,6 +91,14 @@ python3 scripts/server.py /tmp/storage_analysis.json
 ### 存储分析
 
 ![存储报告存储分析](docs/images/report-storage-analysis.jpg)
+
+### 大文件
+
+![存储报告大文件](docs/images/report-big-files.jpg)
+
+### 重复文件
+
+![存储报告重复文件](docs/images/report-duplicates.jpg)
 
 ## 手动生成静态报告
 
